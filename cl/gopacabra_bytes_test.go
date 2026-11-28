@@ -85,7 +85,7 @@ func TestGopacabraPinnedTypePun(t *testing.T) {
 
 // TestGopacabraPinnedCcgoAddr — фаза 12: форми адреси локальної змінної з коду
 // ccgo (коробка виклику через слово, P12.2; аргумент параметра unsafe.Pointer,
-// P12.3) не додають байтів до live pinned;
+// P12.3; адреса лише в uintptr, P12.4) не додають байтів до live pinned;
 // адреса, що втікає в глобальну змінну, лишається pinned.
 func TestGopacabraPinnedCcgoAddr(t *testing.T) {
 	conf := build.NewDefaultConf(build.ModeRun)

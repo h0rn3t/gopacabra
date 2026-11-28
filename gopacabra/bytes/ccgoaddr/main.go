@@ -19,7 +19,7 @@ const (
 	n         = 64
 )
 
-var keep, keepArg unsafe.Pointer
+var keep, keepArg, keepBack unsafe.Pointer
 
 // token — TToken з sqlite: {z, n}.
 type token struct {
@@ -85,6 +85,27 @@ func argEscapes() {
 	storeVia(unsafe.Pointer(&v))
 }
 
+// sigaction бере адресу як uintptr, як ___libc_sigaction у libc_musl.go:670.
+func sigaction(p uintptr) uint64 {
+	return *(*uint64)(unsafe.Pointer(p))
+}
+
+// uintptrArg — адреса лише в uintptr, аргументом функції, як RawSyscall6 у
+// abort_linux.go:39 модуля modernc.org/libc.
+func uintptrArg(i int) uint64 {
+	var sa [4]uint64
+	sa[0] = uint64(i)
+	return sigaction(uintptr(unsafe.Pointer(&sa)))
+}
+
+// uintptrBack — uintptr через арифметику знову стає вказівником і йде в
+// глобальну змінну: змінна лишається pinned, як у gc.
+func uintptrBack(off uintptr) {
+	var v int64 = 11
+	p := uintptr(unsafe.Pointer(&v)) + off
+	keepBack = unsafe.Pointer(p)
+}
+
 func add(a, b int32) int32 { return a + b }
 
 // funcWord — слово значення функції, як __ccgo_fp у modernc.org/libc (P11.5.5).
@@ -134,13 +155,19 @@ func main() {
 			}
 		}, 0},
 		{"argescapes", argEscapes, 8},
+		{"uintptrarg", func() {
+			for i := range n {
+				total += uintptrArg(i)
+			}
+		}, 0},
+		{"uintptrback", func() { uintptrBack(0) }, 8},
 	}
 	for _, c := range cases {
 		if code := expect(c.name, c.run, c.pinned); code != 0 {
 			os.Exit(code)
 		}
 	}
-	if sum != 5*n || *(*uintptr)(keep) != fp || total != n*(n-1)/2+n*(1+7+4) || *(*int64)(keepArg) != 9 {
+	if sum != 5*n || *(*uintptr)(keep) != fp || total != n*(n-1)+n*(1+7+4) || *(*int64)(keepArg) != 9 || *(*int64)(keepBack) != 11 {
 		println("values", sum, total)
 		os.Exit(6)
 	}
