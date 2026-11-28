@@ -99,6 +99,23 @@ CGO_ENABLED=0 go build -a -gcflags='modernc.org/sqlite/lib=-m' -o /dev/null .
 
 Не перевірено: darwin.
 
+## P12.4 Адреса лише в `uintptr` (2026-11-28)
+
+Правило — `gopacabraUintptrOnly` у `cl/gopacabra_free.go`. `gopacabraLocalPun` приймає `uintptr(unsafe.Pointer(&x))`, якщо цей `uintptr` у тій самій функції не стає знову `unsafe.Pointer` — ні прямо, ні через арифметику, phi чи цілі перетворення. Решта використань — аргумент виклику, запис, `return`, порівняння — кінець втечі, як у `gc`. Шлях назад у вказівник `gc` відстежує (`unsafeValue`), тому тут змінна лишається в купі: кейс `uintptrback` фікстури `gopacabra/bytes/ccgoaddr`.
+
+`uintptr`, що дійшов до `go`, теж лишається на стеку, як у `gc`.
+
+**Корпус.** У `modernc.org/sqlite@v1.62.0/lib` усі 737 входжень форми беруть адресу глобальної змінної, а не `*ssa.Alloc`. Локальна змінна з адресою в `uintptr` трапляється лише в `modernc.org/libc@v1.80.1`: `abort_linux.go:39`, `:41` (аргумент `unix.RawSyscall6`) і `libc_musl.go:670` (аргумент `___libc_sigaction`). Тож на live сервісу правило помітно не впливає. Замір `gopacabrastat` не робився.
+
+**ASan use-after-return.** `-asan` запускає LLVM-пас `asan` з інструментуванням use-after-return у режимі `runtime`. На linux/amd64 compiler-rt LLVM 23 вмикає `detect_stack_use_after_return` без опції, тож достатньо `ASAN_OPTIONS=detect_leaks=0`. Фікстура `gopacabra/asan/uintptruaf` читає адресу змінної з функції, що вже повернулась, у горутині. ASan звітує `stack-use-after-return` і в M:N (фейковий стек на стеку fiber: `mn_switch` передає його в `__sanitizer_start_switch_fiber`), і в `gopacabra1to1`. `gopacabra/asan/uintptrlive` — те саме читання в межах кадру, у `main` і в горутині: код 0 без звіту.
+
+**Перевірки** (`987bf4cb5`, `linux/amd64`, LLVM 23):
+- `go test -count=1 ./cl/ -run Gopacabra` з чистим кешем — `ok`;
+- `gopacabra/fixtures.sh` — 0 зі 104 падінь;
+- сервіс `gopacabra/stand/rest`, `-O0 -asan`, `ASAN_OPTIONS=detect_leaks=0` (UAR увімкнено за замовчуванням): сценарій `-c 64 -n 100000` — `errors=0`, лог сервера порожній; повтор на 10 000 — зупинка за SIGINT з кодом 0.
+
+Не перевірено: darwin (там compiler-rt вимикає UAR за замовчуванням, потрібна `detect_stack_use_after_return=1`), `llgo test -O0 -asan` сервісу.
+
 ## P12.5 Залишок live (2026-11-24)
 
 ### Розклад до виправлень
