@@ -173,6 +173,12 @@ func (p *context) gopacabraLocalPun(alloc *ssa.Alloc, deref map[*ssa.Parameter]b
 			if !ok {
 				return false
 			}
+			if isBasicKind(ptr.Type(), types.Uintptr) {
+				if !gopacabraUintptrOnly(ptr, map[ssa.Value]bool{}) {
+					return false
+				}
+				continue
+			}
 			typ, ok := ptr.Type().Underlying().(*types.Pointer)
 			if !ok {
 				return false
@@ -274,6 +280,41 @@ func gopacabraDerefUse(v ssa.Value, use ssa.Instruction, deref map[*ssa.Paramete
 		return true
 	}
 	return false
+}
+
+// gopacabraUintptrOnly: адреса в uintptr v у межах функції не стає знову
+// unsafe.Pointer — ні прямо, ні через арифметику, phi чи цілі перетворення
+// (P12.4). Решта використань — виклик, запис, return, порівняння — кінець
+// втечі, як у gc: uintptr не утримує об'єкт, а стек llgo і fiber M:N не
+// рухається, тож адреса дійсна до виходу з функції. Шлях назад у
+// вказівник gc відстежує (unsafeValue), тому тут він лишає змінну в купі.
+func gopacabraUintptrOnly(v ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return true
+	}
+	seen[v] = true
+	for _, use := range *v.Referrers() {
+		var next ssa.Value
+		switch use := use.(type) {
+		case *ssa.Phi:
+			next = use
+		case *ssa.BinOp:
+			if basic, ok := use.Type().Underlying().(*types.Basic); ok && basic.Info()&types.IsInteger != 0 {
+				next = use
+			}
+		case *ssa.Convert:
+			if isBasicKind(use.Type(), types.UnsafePointer) {
+				return false
+			}
+			next = use
+		case *ssa.ChangeType:
+			next = use
+		}
+		if next != nil && !gopacabraUintptrOnly(next, seen) {
+			return false
+		}
+	}
+	return true
 }
 
 // gopacabraAccessOnly: instr читає чи пише за адресою addr, а саму адресу нікуди
