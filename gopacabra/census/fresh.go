@@ -58,8 +58,34 @@ func publishFresh(prog *ssa.Program, fresh, builders map[*ssa.Function]bool) {
 	programMu.Unlock()
 }
 
+// FreshIndex повертає позицію результату, свіжість якого census рахує
+// (P-NEW-02.5): єдиний результат-вказівник чи зріз (зріз — лише внутрішній)
+// або єдиний результат-вказівник серед кількох, як у func NewX() (*X, error).
+// -1 — такої позиції немає.
+func FreshIndex(sig *types.Signature) int {
+	results := sig.Results()
+	if results.Len() == 1 {
+		_, slice := results.At(0).Type().Underlying().(*types.Slice)
+		if slice || pointee(results.At(0).Type()) != nil {
+			return 0
+		}
+		return -1
+	}
+	index := -1
+	for i := range results.Len() {
+		if pointee(results.At(i).Type()) == nil {
+			continue
+		}
+		if index >= 0 {
+			return -1
+		}
+		index = i
+	}
+	return index
+}
+
 // freshCandidate: тіло є, функція не узагальнена і не з рантайму llgo,
-// результат один і це вказівник чи зріз (зріз — лише внутрішній). MakeMap, MakeChan і подібні викликача
+// і FreshIndex дає позицію. MakeMap, MakeChan і подібні викликача
 // звільняються FreeAccounted з початку блока, тож рантайм слова не дає.
 func freshCandidate(fn *ssa.Function) bool {
 	if fn == nil || fn.Blocks == nil || fn.Pkg == nil || fn.TypeParams().Len() > 0 || fn.Origin() != nil {
@@ -69,12 +95,7 @@ func freshCandidate(fn *ssa.Function) bool {
 	if path == "github.com/xgo-dev/llgo/runtime" || strings.HasPrefix(path, "github.com/xgo-dev/llgo/runtime/") {
 		return false
 	}
-	results := fn.Signature.Results()
-	if results.Len() != 1 {
-		return false
-	}
-	_, slice := results.At(0).Type().Underlying().(*types.Slice)
-	return slice || pointee(results.At(0).Type()) != nil
+	return FreshIndex(fn.Signature) >= 0
 }
 
 // freshBody: кожен return віддає власний об'єкт. Внутрішній результат не
@@ -82,10 +103,11 @@ func freshCandidate(fn *ssa.Function) bool {
 // і дескриптор з цього типу.
 func freshBody(fn *ssa.Function, fresh map[*ssa.Function]bool) bool {
 	interior := returnsInterior(fn)
+	index := FreshIndex(fn.Signature)
 	var base types.Type
 	for _, ret := range returns(fn) {
 		if !interior {
-			if !ownedResult(ret.Results[0], fresh, map[ssa.Value]bool{}) {
+			if !ownedResult(ret.Results[index], index, fresh, map[ssa.Value]bool{}) {
 				return false
 			}
 			continue
@@ -293,7 +315,7 @@ func freshAllocs(fn *ssa.Function) []*ssa.Alloc {
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			if ret, ok := instr.(*ssa.Return); ok {
-				walk(ret.Results[0])
+				walk(ret.Results[FreshIndex(fn.Signature)])
 			}
 		}
 	}
@@ -301,8 +323,9 @@ func freshAllocs(fn *ssa.Function) []*ssa.Alloc {
 }
 
 // ownedResult: v — власний купový Alloc, свіжий результат іншого виклику
-// або phi таких значень, і нічого, крім повернення і власних полів, його не бачить.
-func ownedResult(v ssa.Value, fresh map[*ssa.Function]bool, seen map[ssa.Value]bool) bool {
+// або phi таких значень, і нічого, крім повернення в позиції index і
+// власних полів, його не бачить.
+func ownedResult(v ssa.Value, index int, fresh map[*ssa.Function]bool, seen map[ssa.Value]bool) bool {
 	if seen[v] {
 		return true
 	}
@@ -310,15 +333,22 @@ func ownedResult(v ssa.Value, fresh map[*ssa.Function]bool, seen map[ssa.Value]b
 	switch v := v.(type) {
 	case *ssa.Phi:
 		for _, edge := range v.Edges {
-			if !ownedResult(edge, fresh, seen) {
+			if !ownedResult(edge, index, fresh, seen) {
 				return false
 			}
 		}
 		return true
+	case *ssa.Const:
+		// return nil, err: викликач зменшує nil, а DecAccounted його пропускає.
+		return v.IsNil()
 	case *ssa.Alloc:
-		return v.Heap && ownedUses(v, fresh, map[ssa.Value]bool{})
+		return v.Heap && ownedUses(v, index, fresh, map[ssa.Value]bool{})
 	case *ssa.Call:
-		return freshCall(v, fresh) && ownedUses(v, fresh, map[ssa.Value]bool{})
+		return freshCall(v, fresh) && ownedUses(v, index, fresh, map[ssa.Value]bool{})
+	case *ssa.Extract:
+		call, ok := v.Tuple.(*ssa.Call)
+		return ok && v.Index == FreshIndex(call.Call.Signature()) && freshCall(call, fresh) &&
+			ownedUses(v, index, fresh, map[ssa.Value]bool{})
 	default:
 		return false
 	}
@@ -340,11 +370,11 @@ func freshCall(call *ssa.Call, fresh map[*ssa.Function]bool) bool {
 	return freshProg == callee.Prog && freshBy[callee]
 }
 
-// ownedUses: v повертають, порівнюють, кладуть у phi, що далі так само,
-// або пишуть і читають його поля. У поле обходу йде nil чи свіжий результат,
-// який більше ніде не вживається; поле обходу не читається, бо інакше
-// дитина, яку звільнить власник, вийшла б назовні.
-func ownedUses(v ssa.Value, fresh map[*ssa.Function]bool, seen map[ssa.Value]bool) bool {
+// ownedUses: v повертають у позиції index, порівнюють, кладуть у phi, що
+// далі так само, або пишуть і читають його поля. У поле обходу йде nil чи
+// свіжий результат, який більше ніде не вживається; поле обходу не
+// читається, бо інакше дитина, яку звільнить власник, вийшла б назовні.
+func ownedUses(v ssa.Value, index int, fresh map[*ssa.Function]bool, seen map[ssa.Value]bool) bool {
 	if seen[v] {
 		return true
 	}
@@ -356,9 +386,16 @@ func ownedUses(v ssa.Value, fresh map[*ssa.Function]bool, seen map[ssa.Value]boo
 	ring := CyclicFields(pointee(v.Type()))
 	for _, ref := range *refs {
 		switch ref := ref.(type) {
-		case *ssa.Return, *ssa.DebugRef:
+		case *ssa.DebugRef:
+		case *ssa.Return:
+			// Той самий об'єкт в іншій позиції результату — друга втеча.
+			for i, res := range ref.Results {
+				if res == v && i != index {
+					return false
+				}
+			}
 		case *ssa.Phi:
-			if !ownedUses(ref, fresh, seen) {
+			if !ownedUses(ref, index, fresh, seen) {
 				return false
 			}
 		case *ssa.BinOp:
@@ -447,17 +484,43 @@ func (v1 *v1Ctx) freshSites(instrs []ssa.Instruction) map[ssa.Instruction]bool {
 		if sum == nil || !sum.Fresh || sum.Interior && InteriorBase(call) == nil {
 			continue
 		}
+		site := freshValue(call)
+		if site == nil {
+			// Результат серед кількох відкинуто: об'єкт лишається живим.
+			continue
+		}
 		if out == nil {
 			out = map[ssa.Instruction]bool{}
 		}
-		out[instr] = true
+		out[site] = true
 	}
 	return out
 }
 
-// freshSite: місце — свіжий виклик, а не append. Слово дав викликаний код,
-// тож таке місце звільняє лише Dec.
+// freshValue повертає значення свіжого результату виклику: сам виклик з
+// одним результатом або Extract позиції FreshIndex. nil — Extract немає.
+func freshValue(call *ssa.Call) ssa.Instruction {
+	sig := call.Call.Signature()
+	if sig.Results().Len() == 1 {
+		return call
+	}
+	index := FreshIndex(sig)
+	for _, ref := range *call.Referrers() {
+		if ext, ok := ref.(*ssa.Extract); ok && ext.Index == index {
+			return ext
+		}
+	}
+	return nil
+}
+
+// freshSite: місце — свіжий виклик, а не append, чи Extract свіжого
+// результату серед кількох. Слово дав викликаний код, тож таке місце
+// звільняє лише Dec.
 func freshSite(site ssa.Instruction) bool {
+	if ext, ok := site.(*ssa.Extract); ok {
+		_, call := ext.Tuple.(*ssa.Call)
+		return call
+	}
 	call, ok := site.(*ssa.Call)
 	return ok && ImplicitOrigin(call) == ""
 }

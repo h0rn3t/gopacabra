@@ -54,6 +54,9 @@ func (p *context) gopacabraSiteText(site ssa.Value, op string) string {
 			pos = fn.Pos()
 		}
 	}
+	if ext, ok := site.(*ssa.Extract); ok {
+		pos = ext.Tuple.Pos() // Extract позиції не має; місце — рядок виклику
+	}
 	cat, reason := "unplaced", "-"
 	if instr, ok := site.(ssa.Instruction); ok {
 		if label, ok := p.gopacabraLabel[instr]; ok {

@@ -616,12 +616,13 @@ func returned(n int) (*T, error) {
 	if !strings.Contains(mustNamedFunction(t, mod, "foo.NewT").String(), "runtime.AllocCounted") {
 		t.Error("foo.NewT has no runtime.AllocCounted")
 	}
+	// Dec стоїть на обох виходах; на шляху без помилки — після останнього читання поля.
 	body := mustNamedFunction(t, mod, "foo.local").String()
-	dec, load := strings.Index(body, "runtime.DecAccounted"), strings.LastIndex(body, "load i64")
-	if dec < 0 {
-		t.Errorf("foo.local has no runtime.DecAccounted\n%s", body)
-	} else if dec < load {
-		t.Errorf("foo.local runtime.DecAccounted at %d before the last field load at %d", dec, load)
+	if got := strings.Count(body, "runtime.DecAccounted"); got != 2 {
+		t.Errorf("foo.local runtime.DecAccounted count = %d, want 2\n%s", got, body)
+	}
+	if dec, load := strings.LastIndex(body, "runtime.DecAccounted"), strings.LastIndex(body, "load i64"); dec < load {
+		t.Errorf("foo.local last runtime.DecAccounted at %d before the last field load at %d\n%s", dec, load, body)
 	}
 	for _, name := range []string{"foo.stashed", "foo.returned"} {
 		if got := strings.Count(mustNamedFunction(t, mod, name).String(), "runtime.DecAccounted"); got != 0 {

@@ -1211,7 +1211,7 @@ func (p *context) gopacabraSitePtr(b llssa.Builder, site ssa.Value) llssa.Expr {
 		return llssa.Nil
 	}
 	if gopacabraFreshCall(site) {
-		if census.InteriorBase(site.(*ssa.Call)) != nil {
+		if call, ok := site.(*ssa.Call); ok && census.InteriorBase(call) != nil {
 			return p.gopacabraInteriorPtr(b, expr)
 		}
 		return expr
@@ -1426,9 +1426,15 @@ func isByteSlice(t types.Type) bool {
 	return isBasicKind(slice.Elem(), types.Byte)
 }
 
-// gopacabraFreshCall: місце — свіжий виклик census (не append). Слово дав
-// викликаний код, викликач його лише зменшує.
+// gopacabraFreshCall: місце — свіжий виклик census (не append) чи Extract
+// свіжого результату серед кількох. Слово дав викликаний код, викликач його
+// лише зменшує.
 func gopacabraFreshCall(site ssa.Value) bool {
+	if ext, ok := site.(*ssa.Extract); ok {
+		// Свіжий результат серед кількох (P-NEW-02.5).
+		_, call := ext.Tuple.(*ssa.Call)
+		return call
+	}
 	call, ok := site.(*ssa.Call)
 	return ok && census.ImplicitOrigin(call) == ""
 }
