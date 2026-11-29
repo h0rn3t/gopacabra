@@ -571,6 +571,65 @@ func returned(depth int) *Tree {
 	}
 }
 
+// TestGopacabraFreshMulti — P-NEW-02.5: свіжий результат-вказівник серед
+// кількох. NewT виділяє об'єкт AllocCounted; викликач, що лише читає його,
+// ставить DecAccounted, а той, хто зберігає чи повертає, — ні.
+func TestGopacabraFreshMulti(t *testing.T) {
+	const src = `package foo
+
+import "errors"
+
+type T struct{ n, m int }
+
+var (
+	g   *T
+	bad = errors.New("bad")
+)
+
+func NewT(n int) (*T, error) {
+	if n < 0 {
+		return nil, bad
+	}
+	return &T{n: n}, nil
+}
+
+func local(n int) int {
+	t, err := NewT(n)
+	if err != nil {
+		return -1
+	}
+	return t.n + t.m
+}
+
+func stashed(n int) {
+	g, _ = NewT(n)
+}
+
+func returned(n int) (*T, error) {
+	return NewT(n)
+}
+`
+	mod := compileGopacabraFree(t, src, true)
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mustNamedFunction(t, mod, "foo.NewT").String(), "runtime.AllocCounted") {
+		t.Error("foo.NewT has no runtime.AllocCounted")
+	}
+	body := mustNamedFunction(t, mod, "foo.local").String()
+	dec, load := strings.Index(body, "runtime.DecAccounted"), strings.LastIndex(body, "load i64")
+	if dec < 0 {
+		t.Errorf("foo.local has no runtime.DecAccounted\n%s", body)
+	} else if dec < load {
+		t.Errorf("foo.local runtime.DecAccounted at %d before the last field load at %d", dec, load)
+	}
+	for _, name := range []string{"foo.stashed", "foo.returned"} {
+		if got := strings.Count(mustNamedFunction(t, mod, name).String(), "runtime.DecAccounted"); got != 0 {
+			t.Errorf("%s runtime.DecAccounted count = %d, want 0", name, got)
+		}
+	}
+}
+
 // TestGopacabraReadOnly — P6.7: виклик, що лише читає дерево (рекурсивний Count),
 // DecCyclic не блокує; виклик, що пише в Left чужий вузол, — блокує.
 func TestGopacabraReadOnly(t *testing.T) {
