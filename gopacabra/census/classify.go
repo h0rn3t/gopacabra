@@ -546,6 +546,12 @@ func category(instr ssa.Instruction, k escapeKind, note transferNote, pinned boo
 			typ = types.NewPointer(base)
 		}
 	}
+	// Свіжий результат-інтерфейс — як його єдиний динамічний тип (P12.5.5.5).
+	if call := siteCall(instr); call != nil && types.IsInterface(typ) {
+		if base := FreshIfaceBase(call); base != nil {
+			typ = types.NewPointer(base)
+		}
+	}
 	// Комірка змінної-вказівника — одне слово, а не вузол типу: в цикл вона
 	// входить, лише коли з *T досяжний вказівник на саму комірку, **T.
 	if alloc, ok := instr.(*ssa.Alloc); ok {

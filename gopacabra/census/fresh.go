@@ -62,19 +62,33 @@ func publishFresh(prog *ssa.Program, fresh, builders map[*ssa.Function]bool) {
 // FreshIndex повертає позицію результату, свіжість якого census рахує
 // (P-NEW-02.5): єдиний результат-вказівник чи зріз (зріз — лише внутрішній)
 // або єдиний результат-вказівник серед кількох, як у func NewX() (*X, error).
-// -1 — такої позиції немає.
+// Без вказівника — єдиний результат-інтерфейс, крім error (P12.5.5.5), як у
+// func query() (driver.Rows, error). -1 — такої позиції немає.
 func FreshIndex(sig *types.Signature) int {
 	results := sig.Results()
 	if results.Len() == 1 {
-		_, slice := results.At(0).Type().Underlying().(*types.Slice)
-		if slice || pointee(results.At(0).Type()) != nil {
+		t := results.At(0).Type()
+		_, slice := t.Underlying().(*types.Slice)
+		if slice || pointee(t) != nil || freshIfaceType(t) {
 			return 0
 		}
 		return -1
 	}
-	index := -1
+	if index := onlyResult(results, func(t types.Type) bool { return pointee(t) != nil }); index != -2 {
+		return index
+	}
+	if index := onlyResult(results, freshIfaceType); index >= 0 {
+		return index
+	}
+	return -1
+}
+
+// onlyResult повертає позицію єдиного результату, для якого match істинне;
+// -1 — таких кілька, -2 — жодного.
+func onlyResult(results *types.Tuple, match func(types.Type) bool) int {
+	index := -2
 	for i := range results.Len() {
-		if pointee(results.At(i).Type()) == nil {
+		if !match(results.At(i).Type()) {
 			continue
 		}
 		if index >= 0 {
@@ -83,6 +97,13 @@ func FreshIndex(sig *types.Signature) int {
 		index = i
 	}
 	return index
+}
+
+// freshIfaceType: інтерфейс, який може бути свіжим результатом. error не
+// береться: конструктори помилок — окремий клас, і поза ланцюгом Rows
+// його ніхто не міряв.
+func freshIfaceType(t types.Type) bool {
+	return types.IsInterface(t) && !types.Identical(t, types.Universe.Lookup("error").Type())
 }
 
 // freshCandidate: тіло є, функція не узагальнена і не з рантайму llgo,
@@ -105,6 +126,13 @@ func freshCandidate(fn *ssa.Function) bool {
 func freshBody(fn *ssa.Function, fresh map[*ssa.Function]bool, lookup func(*ssa.Function) *Summary) bool {
 	interior := returnsInterior(fn)
 	o := &owner{index: FreshIndex(fn.Signature), fresh: fresh, lookup: lookup}
+	o.dynamic = fn.Signature.Results().At(o.index).Type()
+	if types.IsInterface(o.dynamic) {
+		// Викликач бере розмір з типу об'єкта: динамічний тип — один вказівник.
+		if o.dynamic = ifaceDynamic(fn, map[*ssa.Function]bool{}); o.dynamic == nil {
+			return false
+		}
+	}
 	var base types.Type
 	for _, ret := range returns(fn) {
 		if !interior {
@@ -156,6 +184,114 @@ func InteriorBase(call *ssa.Call) types.Type {
 		}
 	}
 	return nil
+}
+
+// FreshIfaceBase повертає тип об'єкта, на який вказує слово даних свіжого
+// результату-інтерфейсу виклику call (P12.5.5.5), або nil, якщо результат не
+// інтерфейс чи тіла викликаної функції немає.
+func FreshIfaceBase(call *ssa.Call) types.Type {
+	callee := compiled(call.Call.StaticCallee())
+	if callee == nil || callee.Blocks == nil {
+		return nil
+	}
+	index := FreshIndex(callee.Signature)
+	if index < 0 || !types.IsInterface(callee.Signature.Results().At(index).Type()) {
+		return nil
+	}
+	if t := ifaceDynamic(callee, map[*ssa.Function]bool{}); t != nil {
+		return pointee(t)
+	}
+	return nil
+}
+
+// ifaceDynamic повертає єдиний динамічний тип-вказівник результату-інтерфейсу
+// fn у позиції FreshIndex або nil, якщо типів кілька чи якийсь невідомий.
+// Значення йдуть через phi, комірку результату і свіжі виклики.
+func ifaceDynamic(fn *ssa.Function, visiting map[*ssa.Function]bool) types.Type {
+	if visiting[fn] {
+		return nil
+	}
+	visiting[fn] = true
+	defer delete(visiting, fn)
+	var found types.Type
+	known := true
+	seen := map[ssa.Value]bool{}
+	var walk func(ssa.Value)
+	walk = func(v ssa.Value) {
+		if !known || seen[v] {
+			return
+		}
+		seen[v] = true
+		var t types.Type
+		switch v := v.(type) {
+		case *ssa.Const:
+			if !v.IsNil() {
+				known = false
+			}
+			return
+		case *ssa.Phi:
+			for _, edge := range v.Edges {
+				walk(edge)
+			}
+			return
+		case *ssa.UnOp:
+			cells := map[ssa.Value]bool{}
+			if v.Op != token.MUL || !cellAliases(v.X, cells) {
+				known = false
+				return
+			}
+			for cell := range cells {
+				for _, ref := range *cell.Referrers() {
+					if store, ok := ref.(*ssa.Store); ok {
+						walk(store.Val)
+					}
+				}
+			}
+			return
+		case *ssa.MakeInterface:
+			t = v.X.Type()
+		case *ssa.Call:
+			t = freshDynamic(v, visiting)
+		case *ssa.Extract:
+			if call, ok := v.Tuple.(*ssa.Call); ok && v.Index == FreshIndex(call.Call.Signature()) {
+				t = freshDynamic(call, visiting)
+			}
+		}
+		switch {
+		case t == nil || pointee(t) == nil:
+			known = false
+		case found == nil:
+			found = t
+		case !types.Identical(found, t):
+			known = false
+		}
+	}
+	index := FreshIndex(fn.Signature)
+	for _, ret := range returns(fn) {
+		walk(ret.Results[index])
+	}
+	if !known {
+		return nil
+	}
+	return found
+}
+
+// freshDynamic — динамічний тип результату виклику: статичний тип
+// вказівника або тип, який повертає тіло викликаної функції-інтерфейсу.
+func freshDynamic(call *ssa.Call, visiting map[*ssa.Function]bool) types.Type {
+	callee := compiled(call.Call.StaticCallee())
+	if callee == nil || callee.Blocks == nil {
+		return nil
+	}
+	index := FreshIndex(callee.Signature)
+	if index < 0 {
+		return nil
+	}
+	t := callee.Signature.Results().At(index).Type()
+	if !types.IsInterface(t) {
+		return t
+	}
+	return ifaceDynamic(callee, visiting)
 }
 
 // interiorBase повертає Alloc в основі ланцюга FieldAddr і Slice з хоча б
@@ -307,6 +443,8 @@ func freshAllocs(fn *ssa.Function) []*ssa.Alloc {
 			}
 		case *ssa.Alloc:
 			out = append(out, v)
+		case *ssa.MakeInterface:
+			walk(v.X)
 		case *ssa.UnOp:
 			// Комірка результату: замикання пишуть у неї лише nil і її ж
 			// значення, тож об'єкти — ті, що пише сама функція.
@@ -354,6 +492,9 @@ type owner struct {
 	index  int
 	fresh  map[*ssa.Function]bool
 	lookup func(*ssa.Function) *Summary
+	// dynamic — тип-вказівник об'єкта; через нього виклик методу
+	// інтерфейсу знаходить метод (P12.5.5.5).
+	dynamic types.Type
 	// cell — комірка результату і її вільні змінні в defer-замиканнях
 	// (P12.5.5.4); nil, доки return не прочитав комірку.
 	cell map[ssa.Value]bool
@@ -388,15 +529,18 @@ func (o *owner) result(v ssa.Value, seen map[ssa.Value]bool) bool {
 			o.uses(v, map[ssa.Value]bool{})
 	case *ssa.UnOp:
 		return v.Op == token.MUL && o.ownedCell(v.X)
+	case *ssa.MakeInterface:
+		// Об'єкт у слові даних; uses(X) перевіряє і сам інтерфейс.
+		return o.result(v.X, seen)
 	default:
 		return false
 	}
 }
 
 // ownedCell: x — комірка іменованого результату (newRows драйвера sqlite):
-// функція пише в неї власні результати, defer-замикання — лише nil і її ж
-// значення, а прочитане з неї вживається, як в uses. Комірка в результаті
-// одна; її значення — як ребра phi.
+// функція пише в неї власні результати, замикання — лише nil, її ж значення
+// і свіжі результати викликів (stmt.query, P12.5.5.5), а прочитане з неї
+// вживається, як в uses. Комірка в результаті одна; її значення — як ребра phi.
 func (o *owner) ownedCell(x ssa.Value) bool {
 	cell, ok := x.(*ssa.Alloc)
 	if !ok {
@@ -419,7 +563,7 @@ func (o *owner) ownedCell(x ssa.Value) bool {
 				if load, ok := ref.Val.(*ssa.UnOp); ok && load.Op == token.MUL && o.cell[load.X] {
 					continue
 				}
-				if alias != cell || !o.result(ref.Val, map[ssa.Value]bool{}) {
+				if alias != cell && !calledResult(ref.Val) || !o.result(ref.Val, map[ssa.Value]bool{}) {
 					return false
 				}
 			case *ssa.UnOp:
@@ -432,10 +576,23 @@ func (o *owner) ownedCell(x ssa.Value) bool {
 	return true
 }
 
+// calledResult: v — результат виклику чи інтерфейс з ним. Замикання не
+// пише в комірку власний Alloc: AllocCounted рахується лише для функції.
+func calledResult(v ssa.Value) bool {
+	if mi, ok := v.(*ssa.MakeInterface); ok {
+		v = mi.X
+	}
+	switch v.(type) {
+	case *ssa.Call, *ssa.Extract:
+		return true
+	}
+	return false
+}
+
 // cellAliases додає в out комірку і вільні змінні замикань, які її
-// захоплюють. Комірку лише читають і пишуть; замикання лише відкладають
-// через defer: горутина пережила б кадр, а виклик замикання тут не
-// розбирається.
+// захоплюють. Комірку лише читають і пишуть; замикання відкладають через
+// defer або кличуть одразу: обидва виконуються в кадрі, а горутина пережила б
+// його.
 func cellAliases(cell ssa.Value, out map[ssa.Value]bool) bool {
 	out[cell] = true
 	for _, ref := range *cell.Referrers() {
@@ -454,6 +611,10 @@ func cellAliases(cell ssa.Value, out map[ssa.Value]bool) bool {
 				switch use := use.(type) {
 				case *ssa.DebugRef:
 				case *ssa.Defer:
+					if use.Call.Value != ref || slices.Contains(use.Call.Args, ssa.Value(ref)) {
+						return false
+					}
+				case *ssa.Call:
 					if use.Call.Value != ref || slices.Contains(use.Call.Args, ssa.Value(ref)) {
 						return false
 					}
@@ -522,8 +683,16 @@ func (o *owner) uses(v ssa.Value, seen map[ssa.Value]bool) bool {
 			if !ownedField(ref, slices.Contains(ring, ref.Field), o.fresh) {
 				return false
 			}
+		case *ssa.MakeInterface:
+			if !o.uses(ref, seen) {
+				return false
+			}
+		case *ssa.TypeAssert:
+			if !o.asserted(ref, seen) {
+				return false
+			}
 		case *ssa.Call:
-			if !o.borrowed(ref, v, len(ring) > 0) {
+			if !o.borrowed(ref, v) {
 				return false
 			}
 		default:
@@ -533,19 +702,59 @@ func (o *owner) uses(v ssa.Value, seen map[ssa.Value]bool) bool {
 	return true
 }
 
-// borrowed: статичний виклик лише позичає v (r.Close() у newRows): за
-// зведенням параметр не зберігається, не повертається і не закріплюється.
-// З полями обходу і вміст параметра не виходить, бо дитину звільнить власник.
-func (o *owner) borrowed(call *ssa.Call, v ssa.Value, ring bool) bool {
-	callee := call.Call.StaticCallee()
-	if callee == nil || call.Call.Value == v || o.lookup == nil {
+// asserted: r.(*rows) з власного інтерфейсу — той самий об'єкт.
+func (o *owner) asserted(assert *ssa.TypeAssert, seen map[ssa.Value]bool) bool {
+	if !assert.CommaOk {
+		return o.uses(assert, seen)
+	}
+	for _, ref := range *assert.Referrers() {
+		switch ref := ref.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Extract:
+			if ref.Index == 0 && !o.uses(ref, seen) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// borrowed: виклик лише позичає v (r.Close() у newRows): за зведенням
+// параметр не зберігається, не повертається і не закріплюється. З полями
+// обходу і вміст параметра не виходить, бо дитину звільнить власник. Метод
+// інтерфейсу на v (P12.5.5.5) — метод динамічного типу, v — його отримувач.
+func (o *owner) borrowed(call *ssa.Call, v ssa.Value) bool {
+	if o.lookup == nil {
+		return false
+	}
+	callee, params := call.Call.StaticCallee(), call.Call.Args
+	if call.Call.IsInvoke() {
+		if o.dynamic == nil {
+			return false
+		}
+		prog := call.Parent().Prog
+		if prog.MethodSets.MethodSet(o.dynamic).Lookup(call.Call.Method.Pkg(), call.Call.Method.Name()) == nil {
+			return false
+		}
+		callee = prog.LookupMethod(o.dynamic, call.Call.Method.Pkg(), call.Call.Method.Name())
+		params = append([]ssa.Value{call.Call.Value}, params...)
+	} else if call.Call.Value == v {
+		return false
+	}
+	if callee == nil {
 		return false
 	}
 	sum := o.lookup(callee)
 	if sum == nil {
 		return false
 	}
-	for i, arg := range call.Call.Args {
+	ring := len(CyclicFields(pointee(v.Type()))) > 0
+	if o.dynamic != nil && types.IsInterface(v.Type()) {
+		ring = len(CyclicFields(pointee(o.dynamic))) > 0
+	}
+	for i, arg := range params {
 		if arg != v {
 			continue
 		}
@@ -592,7 +801,8 @@ func movedChild(v ssa.Value, store *ssa.Store, fresh map[*ssa.Function]bool) boo
 		return c.IsNil()
 	}
 	call, ok := v.(*ssa.Call)
-	if !ok || !freshCall(call, fresh) {
+	// Каскад через поле-інтерфейс — P12.5.5.10.
+	if !ok || types.IsInterface(call.Type()) || !freshCall(call, fresh) {
 		return false
 	}
 	refs := call.Referrers()
@@ -651,6 +861,15 @@ func freshValue(call *ssa.Call) ssa.Instruction {
 		}
 	}
 	return nil
+}
+
+// siteCall повертає виклик місця: сам виклик чи кортеж Extract.
+func siteCall(site ssa.Instruction) *ssa.Call {
+	if ext, ok := site.(*ssa.Extract); ok {
+		site, _ = ext.Tuple.(*ssa.Call)
+	}
+	call, _ := site.(*ssa.Call)
+	return call
 }
 
 // freshSite: місце — свіжий виклик, а не append, чи Extract свіжого

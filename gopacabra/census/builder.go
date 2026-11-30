@@ -29,7 +29,9 @@ func builderResults(funcs []*ssa.Function, fresh map[*ssa.Function]bool) map[*ss
 	// йому немає звідки взяти.
 	for fn := range fresh {
 		// Регіон бере лише функцію з одним результатом (P-NEW-02.5 будівників не змінює).
-		if !returnsInterior(fn) && len(fn.FreeVars) == 0 && fn.Signature.Results().Len() == 1 {
+		// І без результату-інтерфейсу (P12.5.5.5): регіон звільняє дерево вказівників.
+		results := fn.Signature.Results()
+		if !returnsInterior(fn) && len(fn.FreeVars) == 0 && results.Len() == 1 && !types.IsInterface(results.At(0).Type()) {
 			out[fn] = true
 		}
 	}

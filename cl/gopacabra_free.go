@@ -1098,6 +1098,16 @@ func gopacabraElem(site ssa.Value) types.Type {
 			return base
 		}
 	}
+	if types.IsInterface(site.Type()) && gopacabraFreshCall(site) {
+		call, _ := site.(*ssa.Call)
+		if ext, ok := site.(*ssa.Extract); ok {
+			call, _ = ext.Tuple.(*ssa.Call)
+		}
+		if call != nil {
+			return census.FreshIfaceBase(call)
+		}
+		return nil
+	}
 	ptr, ok := types.Unalias(site.Type()).Underlying().(*types.Pointer)
 	if !ok {
 		return nil
@@ -1213,6 +1223,10 @@ func (p *context) gopacabraSitePtr(b llssa.Builder, site ssa.Value) llssa.Expr {
 	if gopacabraFreshCall(site) {
 		if call, ok := site.(*ssa.Call); ok && census.InteriorBase(call) != nil {
 			return p.gopacabraInteriorPtr(b, expr)
+		}
+		if types.IsInterface(site.Type()) {
+			// Свіжий результат-інтерфейс: об'єкт — слово даних (P12.5.5.5).
+			return b.InterfaceData(expr)
 		}
 		return expr
 	}

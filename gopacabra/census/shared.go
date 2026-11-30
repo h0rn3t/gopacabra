@@ -330,7 +330,8 @@ func movedInto(store *ssa.Store, ctx *v1Ctx) bool {
 		return false
 	}
 	sum := summaryOf(ctx, call.Call.StaticCallee())
-	return sum != nil && sum.Fresh && !sum.Interior && onlyUser(call, store)
+	// Каскад через поле-інтерфейс — P12.5.5.10.
+	return sum != nil && sum.Fresh && !sum.Interior && !types.IsInterface(call.Type()) && onlyUser(call, store)
 }
 
 func readOnlyValue(v ssa.Value, ctx *v1Ctx) bool {
