@@ -631,6 +631,63 @@ func returned(n int) (*T, error) {
 	}
 }
 
+// TestGopacabraFreshNamed — P12.5.5.4: свіжий результат через комірку
+// іменованого результату, яку захоплює defer-замикання (newRows драйвера
+// sqlite). newRows виділяє rows AllocCounted, викликач, що лише читає,
+// ставить DecAccounted.
+func TestGopacabraFreshNamed(t *testing.T) {
+	const src = `package foo
+
+import "errors"
+
+type rows struct {
+	n    int
+	done bool
+}
+
+var bad = errors.New("bad")
+
+func (r *rows) Close() error {
+	r.done = true
+	return nil
+}
+
+func newRows(n int) (r *rows, err error) {
+	r = &rows{}
+	defer func() {
+		if err != nil {
+			r.Close()
+			r = nil
+		}
+	}()
+	if n < 0 {
+		return r, bad
+	}
+	r.n = n
+	return r, nil
+}
+
+func local(n int) int {
+	r, err := newRows(n)
+	if err != nil {
+		return -1
+	}
+	return r.n
+}
+`
+	mod := compileGopacabraFree(t, src, true)
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mustNamedFunction(t, mod, "foo.newRows").String(), "runtime.AllocCounted") {
+		t.Error("foo.newRows has no runtime.AllocCounted")
+	}
+	body := mustNamedFunction(t, mod, "foo.local").String()
+	if dec, load := strings.LastIndex(body, "runtime.DecAccounted"), strings.LastIndex(body, "load i64"); dec < 0 || dec < load {
+		t.Errorf("foo.local last runtime.DecAccounted at %d, want after the last field load at %d\n%s", dec, load, body)
+	}
+}
+
 // TestGopacabraReadOnly — P6.7: виклик, що лише читає дерево (рекурсивний Count),
 // DecCyclic не блокує; виклик, що пише в Left чужий вузол, — блокує.
 func TestGopacabraReadOnly(t *testing.T) {
