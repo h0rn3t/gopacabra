@@ -140,7 +140,7 @@ func packageSummaries(pass *analysis.Pass, funcs []*ssa.Function) map[*ssa.Funct
 			push(caller)
 		}
 	}
-	fresh := freshResults(funcs)
+	fresh := freshResults(funcs, lookup)
 	for fn := range fresh {
 		if s := cur[fn]; s != nil {
 			s.Fresh = true

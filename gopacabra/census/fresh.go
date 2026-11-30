@@ -20,7 +20,8 @@ var (
 
 // freshResults повертає функції funcs зі свіжим результатом. Якщо
 // PublishProgram уже порахував цю програму, значення береться звідти.
-func freshResults(funcs []*ssa.Function) map[*ssa.Function]bool {
+// lookup дає зведення параметрів викликів, що лише позичають об'єкт.
+func freshResults(funcs []*ssa.Function, lookup func(*ssa.Function) *Summary) map[*ssa.Function]bool {
 	programMu.Lock()
 	prog, by := freshProg, freshBy
 	programMu.Unlock()
@@ -43,7 +44,7 @@ func freshResults(funcs []*ssa.Function) map[*ssa.Function]bool {
 	for changed := true; changed; {
 		changed = false
 		for fn := range out {
-			if !freshBody(fn, out) {
+			if !freshBody(fn, out, lookup) {
 				delete(out, fn)
 				changed = true
 			}
@@ -101,13 +102,13 @@ func freshCandidate(fn *ssa.Function) bool {
 // freshBody: кожен return віддає власний об'єкт. Внутрішній результат не
 // змішується з базовим, і всі його бази одного типу: викликач бере розмір
 // і дескриптор з цього типу.
-func freshBody(fn *ssa.Function, fresh map[*ssa.Function]bool) bool {
+func freshBody(fn *ssa.Function, fresh map[*ssa.Function]bool, lookup func(*ssa.Function) *Summary) bool {
 	interior := returnsInterior(fn)
-	index := FreshIndex(fn.Signature)
+	o := &owner{index: FreshIndex(fn.Signature), fresh: fresh, lookup: lookup}
 	var base types.Type
 	for _, ret := range returns(fn) {
 		if !interior {
-			if !ownedResult(ret.Results[index], index, fresh, map[ssa.Value]bool{}) {
+			if !o.result(ret.Results[o.index], map[ssa.Value]bool{}) {
 				return false
 			}
 			continue
@@ -181,7 +182,7 @@ func interiorBase(v ssa.Value) *ssa.Alloc {
 
 // ownedInterior повертає купový Alloc x, якщо v — &x.f чи x[i:j] всередині
 // x, а x і похідні від нього лише повертаються, читаються, пишуться і
-// порівнюються. Поле обходу не повертається і не читається, як в ownedUses.
+// порівнюються. Поле обходу не повертається і не читається, як в owner.uses.
 func ownedInterior(v ssa.Value, fresh map[*ssa.Function]bool) *ssa.Alloc {
 	alloc := interiorBase(v)
 	if alloc == nil || !alloc.Heap || !insideBlock(v) || !derivedUses(alloc, alloc, fresh) {
@@ -306,6 +307,16 @@ func freshAllocs(fn *ssa.Function) []*ssa.Alloc {
 			}
 		case *ssa.Alloc:
 			out = append(out, v)
+		case *ssa.UnOp:
+			// Комірка результату: замикання пишуть у неї лише nil і її ж
+			// значення, тож об'єкти — ті, що пише сама функція.
+			if cell, ok := v.X.(*ssa.Alloc); ok {
+				for _, ref := range *cell.Referrers() {
+					if store, ok := ref.(*ssa.Store); ok && store.Addr == cell {
+						walk(store.Val)
+					}
+				}
+			}
 		case *ssa.FieldAddr, *ssa.Slice:
 			if alloc := interiorBase(v); alloc != nil {
 				out = append(out, alloc)
@@ -320,38 +331,6 @@ func freshAllocs(fn *ssa.Function) []*ssa.Alloc {
 		}
 	}
 	return out
-}
-
-// ownedResult: v — власний купový Alloc, свіжий результат іншого виклику
-// або phi таких значень, і нічого, крім повернення в позиції index і
-// власних полів, його не бачить.
-func ownedResult(v ssa.Value, index int, fresh map[*ssa.Function]bool, seen map[ssa.Value]bool) bool {
-	if seen[v] {
-		return true
-	}
-	seen[v] = true
-	switch v := v.(type) {
-	case *ssa.Phi:
-		for _, edge := range v.Edges {
-			if !ownedResult(edge, index, fresh, seen) {
-				return false
-			}
-		}
-		return true
-	case *ssa.Const:
-		// return nil, err: викликач зменшує nil, а DecAccounted його пропускає.
-		return v.IsNil()
-	case *ssa.Alloc:
-		return v.Heap && ownedUses(v, index, fresh, map[ssa.Value]bool{})
-	case *ssa.Call:
-		return freshCall(v, fresh) && ownedUses(v, index, fresh, map[ssa.Value]bool{})
-	case *ssa.Extract:
-		call, ok := v.Tuple.(*ssa.Call)
-		return ok && v.Index == FreshIndex(call.Call.Signature()) && freshCall(call, fresh) &&
-			ownedUses(v, index, fresh, map[ssa.Value]bool{})
-	default:
-		return false
-	}
 }
 
 func freshCall(call *ssa.Call, fresh map[*ssa.Function]bool) bool {
@@ -370,11 +349,137 @@ func freshCall(call *ssa.Call, fresh map[*ssa.Function]bool) bool {
 	return freshProg == callee.Prog && freshBy[callee]
 }
 
-// ownedUses: v повертають у позиції index, порівнюють, кладуть у phi, що
-// далі так само, або пишуть і читають його поля. У поле обходу йде nil чи
-// свіжий результат, який більше ніде не вживається; поле обходу не
-// читається, бо інакше дитина, яку звільнить власник, вийшла б назовні.
-func ownedUses(v ssa.Value, index int, fresh map[*ssa.Function]bool, seen map[ssa.Value]bool) bool {
+// owner перевіряє, що результат у позиції index — власний об'єкт функції.
+type owner struct {
+	index  int
+	fresh  map[*ssa.Function]bool
+	lookup func(*ssa.Function) *Summary
+	// cell — комірка результату і її вільні змінні в defer-замиканнях
+	// (P12.5.5.4); nil, доки return не прочитав комірку.
+	cell map[ssa.Value]bool
+}
+
+// result: v — власний купový Alloc, свіжий результат іншого виклику,
+// значення комірки результату або phi таких значень, і нічого, крім
+// повернення в позиції index і власних полів, його не бачить.
+func (o *owner) result(v ssa.Value, seen map[ssa.Value]bool) bool {
+	if seen[v] {
+		return true
+	}
+	seen[v] = true
+	switch v := v.(type) {
+	case *ssa.Phi:
+		for _, edge := range v.Edges {
+			if !o.result(edge, seen) {
+				return false
+			}
+		}
+		return true
+	case *ssa.Const:
+		// return nil, err: викликач зменшує nil, а DecAccounted його пропускає.
+		return v.IsNil()
+	case *ssa.Alloc:
+		return v.Heap && o.uses(v, map[ssa.Value]bool{})
+	case *ssa.Call:
+		return freshCall(v, o.fresh) && o.uses(v, map[ssa.Value]bool{})
+	case *ssa.Extract:
+		call, ok := v.Tuple.(*ssa.Call)
+		return ok && v.Index == FreshIndex(call.Call.Signature()) && freshCall(call, o.fresh) &&
+			o.uses(v, map[ssa.Value]bool{})
+	case *ssa.UnOp:
+		return v.Op == token.MUL && o.ownedCell(v.X)
+	default:
+		return false
+	}
+}
+
+// ownedCell: x — комірка іменованого результату (newRows драйвера sqlite):
+// функція пише в неї власні результати, defer-замикання — лише nil і її ж
+// значення, а прочитане з неї вживається, як в uses. Комірка в результаті
+// одна; її значення — як ребра phi.
+func (o *owner) ownedCell(x ssa.Value) bool {
+	cell, ok := x.(*ssa.Alloc)
+	if !ok {
+		return false
+	}
+	if o.cell != nil {
+		return o.cell[cell]
+	}
+	o.cell = map[ssa.Value]bool{}
+	if !cellAliases(cell, o.cell) {
+		return false
+	}
+	for alias := range o.cell {
+		for _, ref := range *alias.Referrers() {
+			switch ref := ref.(type) {
+			case *ssa.Store:
+				if c, ok := ref.Val.(*ssa.Const); ok && c.IsNil() {
+					continue
+				}
+				if load, ok := ref.Val.(*ssa.UnOp); ok && load.Op == token.MUL && o.cell[load.X] {
+					continue
+				}
+				if alias != cell || !o.result(ref.Val, map[ssa.Value]bool{}) {
+					return false
+				}
+			case *ssa.UnOp:
+				if !o.uses(ref, map[ssa.Value]bool{}) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// cellAliases додає в out комірку і вільні змінні замикань, які її
+// захоплюють. Комірку лише читають і пишуть; замикання лише відкладають
+// через defer: горутина пережила б кадр, а виклик замикання тут не
+// розбирається.
+func cellAliases(cell ssa.Value, out map[ssa.Value]bool) bool {
+	out[cell] = true
+	for _, ref := range *cell.Referrers() {
+		switch ref := ref.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Store:
+			if ref.Addr != cell {
+				return false
+			}
+		case *ssa.UnOp:
+			if ref.Op != token.MUL {
+				return false
+			}
+		case *ssa.MakeClosure:
+			for _, use := range *ref.Referrers() {
+				switch use := use.(type) {
+				case *ssa.DebugRef:
+				case *ssa.Defer:
+					if use.Call.Value != ref || slices.Contains(use.Call.Args, ssa.Value(ref)) {
+						return false
+					}
+				default:
+					return false
+				}
+			}
+			fn := ref.Fn.(*ssa.Function)
+			for i, bound := range ref.Bindings {
+				if bound == cell && !cellAliases(fn.FreeVars[i], out) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// uses: v повертають у позиції index, порівнюють, кладуть у phi чи комірку
+// результату, що далі так само, пишуть і читають його поля або позичають
+// виклику. У поле обходу йде nil чи свіжий результат, який більше ніде не
+// вживається; поле обходу не читається, бо інакше дитина, яку звільнить
+// власник, вийшла б назовні.
+func (o *owner) uses(v ssa.Value, seen map[ssa.Value]bool) bool {
 	if seen[v] {
 		return true
 	}
@@ -390,12 +495,12 @@ func ownedUses(v ssa.Value, index int, fresh map[*ssa.Function]bool, seen map[ss
 		case *ssa.Return:
 			// Той самий об'єкт в іншій позиції результату — друга втеча.
 			for i, res := range ref.Results {
-				if res == v && i != index {
+				if res == v && i != o.index {
 					return false
 				}
 			}
 		case *ssa.Phi:
-			if !ownedUses(ref, index, fresh, seen) {
+			if !o.uses(ref, seen) {
 				return false
 			}
 		case *ssa.BinOp:
@@ -404,16 +509,51 @@ func ownedUses(v ssa.Value, index int, fresh map[*ssa.Function]bool, seen map[ss
 			}
 		case *ssa.Store:
 			if ref.Addr != v {
+				// Значення комірки перевіряє ownedCell.
+				if ref.Val == v && o.cell[ref.Addr] {
+					continue
+				}
 				return false
 			}
 			if _, ok := ref.Val.(*ssa.Const); !ok {
 				return false
 			}
 		case *ssa.FieldAddr:
-			if !ownedField(ref, slices.Contains(ring, ref.Field), fresh) {
+			if !ownedField(ref, slices.Contains(ring, ref.Field), o.fresh) {
+				return false
+			}
+		case *ssa.Call:
+			if !o.borrowed(ref, v, len(ring) > 0) {
 				return false
 			}
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// borrowed: статичний виклик лише позичає v (r.Close() у newRows): за
+// зведенням параметр не зберігається, не повертається і не закріплюється.
+// З полями обходу і вміст параметра не виходить, бо дитину звільнить власник.
+func (o *owner) borrowed(call *ssa.Call, v ssa.Value, ring bool) bool {
+	callee := call.Call.StaticCallee()
+	if callee == nil || call.Call.Value == v || o.lookup == nil {
+		return false
+	}
+	sum := o.lookup(callee)
+	if sum == nil {
+		return false
+	}
+	for i, arg := range call.Call.Args {
+		if arg != v {
+			continue
+		}
+		if i >= len(sum.Params) {
+			return false
+		}
+		p := sum.Params[i]
+		if p.Unknown || p.Side != 0 || len(p.Alias) > 0 || len(p.Holds) > 0 || p.Pinned || ring && p.Content != 0 {
 			return false
 		}
 	}
