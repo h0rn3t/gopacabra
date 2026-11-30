@@ -688,6 +688,104 @@ func local(n int) int {
 	}
 }
 
+// TestGopacabraFreshIface — P12.5.5.5: свіжий результат-інтерфейс (форма
+// stmt.query і conn.query драйвера sqlite). Викликач, що лише читає
+// r.(*rows), ставить DecAccounted на слово даних інтерфейсу з розміром rows;
+// connQuery, яка результат повертає, — ні.
+func TestGopacabraFreshIface(t *testing.T) {
+	const src = `package foo
+
+import "errors"
+
+type Rows interface{ Close() error }
+
+type rows struct {
+	n, m  int
+	reuse bool
+}
+
+func (r *rows) Close() error {
+	r.reuse = false
+	return nil
+}
+
+var bad = errors.New("bad")
+
+func newRows(n int) (*rows, error) {
+	if n < 0 {
+		return nil, bad
+	}
+	return &rows{n: n}, nil
+}
+
+func query(n, parts int) (r Rows, err error) {
+	defer func() {
+		if r == nil && err == nil {
+			r, err = newRows(0)
+		}
+	}()
+	for i := 0; i < parts; i++ {
+		err = func() error {
+			if r != nil {
+				r.Close()
+			}
+			var e error
+			r, e = newRows(n + i)
+			return e
+		}()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r != nil {
+		r.(*rows).reuse = true
+	}
+	return r, nil
+}
+
+func connQuery(n int) (Rows, error) {
+	r, err := query(n, 2)
+	if err != nil {
+		return nil, err
+	}
+	r.(*rows).reuse = false
+	return r, nil
+}
+
+func local(n int) int {
+	r, err := connQuery(n)
+	if err != nil {
+		return -1
+	}
+	return r.(*rows).m + r.(*rows).n
+}
+`
+	mod := compileGopacabraFree(t, src, true)
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mustNamedFunction(t, mod, "foo.newRows").String(), "runtime.AllocCounted") {
+		t.Error("foo.newRows has no runtime.AllocCounted")
+	}
+	body := mustNamedFunction(t, mod, "foo.local").String()
+	sized := 0
+	for line := range strings.Lines(body) {
+		if strings.Contains(line, "runtime.DecAccounted") && strings.Contains(line, ", i64 24)") {
+			sized++
+		}
+	}
+	if sized == 0 {
+		t.Errorf("foo.local has no runtime.DecAccounted of 24 bytes (rows)\n%s", body)
+	}
+	if dec, load := strings.LastIndex(body, "runtime.DecAccounted"), strings.LastIndex(body, "load i64"); dec < load {
+		t.Errorf("foo.local last runtime.DecAccounted at %d before the last field load at %d\n%s", dec, load, body)
+	}
+	// У query DecAccounted ставиться лише на комірки r і err; rows звідти виходить.
+	if got := strings.Count(mustNamedFunction(t, mod, "foo.connQuery").String(), "runtime.DecAccounted"); got != 0 {
+		t.Errorf("foo.connQuery runtime.DecAccounted count = %d, want 0", got)
+	}
+}
+
 // TestGopacabraReadOnly — P6.7: виклик, що лише читає дерево (рекурсивний Count),
 // DecCyclic не блокує; виклик, що пише в Left чужий вузол, — блокує.
 func TestGopacabraReadOnly(t *testing.T) {
