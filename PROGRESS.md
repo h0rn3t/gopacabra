@@ -329,3 +329,22 @@
   - скільки функцій з результатом-інтерфейсом стали свіжими;
   - darwin, повний `go test ./cl/`, `GOROOT/test`.
 - Наступне: P12.5.5.6 (свіжий виклик методу інтерфейсу, `ctxDriverQuery`).
+
+## 2026-12-02 — P12.5.5.6 Свіжий виклик методу інтерфейсу
+
+- Тест спершу (`985ad88e1`): `TestFreshInvoke` (census), `TestGopacabraFreshInvoke` (cl), `gopacabra/asan/freshinvoke`. Усі червоні до реалізації: фікстура — `live rc-local delta 32000`.
+- Реалізація (`05a5ebce5`):
+  - `PublishProgram` будує індекс `implBy` — методи зі свіжою позицією результату з множин методів `RuntimeTypes` та іменованих типів рівня пакета (і вказівників на них). `methodNames` тепер бере ці типи з `declaredTypes`;
+  - `invokeTargets` — методи з ключем і сигнатурою виклику; тіло — оголошений метод (`declaredBody`). Метод поля-інтерфейсу чи узагальненого типу, порожній набір і неопублікована програма — відмова;
+  - `freshCall` і `freshDynamic` перевіряють усі тіла (`freshCallees`); `FreshIfaceBase` бере тип з них; виклик методу — свіже місце у викликача (`freshSites`).
+- Перевірки:
+  - `go test ./gopacabra/census/...` — `ok`;
+  - `go test -count=1 -timeout 90m ./cl/ -run Gopacabra` з чистим кешем — `ok`;
+  - `gopacabra/fixtures.sh` — 1 зі 108 падінь: `accountshard` (`live 1 before 2848 after 2856`). У шести повторних прогонах вона проходить. Фікстура міряє облік рантайму з восьми горутин і census не зачіпає. Як `opstat`, це нестабільність M:N;
+  - `gofmt`, `go vet` (census, cl), `golangci-lint --new-from-rev` — чисто; `go fix -diff` — лише давні hunk-и в незмінених файлах.
+- Не перевірено:
+  - сервіс: шляху до нього в репозиторії немає; `Dec` на ньому — не раніше P12.5.5.7 (`withLock`);
+  - час `implMethods` на великій програмі (охоплює всі `RuntimeTypes`);
+  - фікстура `gopacabra/bytes/sqlrows` з розкладу досі не додана;
+  - darwin, повний `go test ./cl/`, `GOROOT/test`.
+- Наступне: P12.5.5.7 (свіжий результат через комірку замикання, `withLock` і `db.retry`).
