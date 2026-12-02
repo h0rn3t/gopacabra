@@ -190,7 +190,18 @@ var (
 	// declaredIn — програма, для якої PublishProgram зібрав declaredMethods.
 	declaredIn      *ssa.Program
 	declaredMethods map[string]bool
+	// implBy — методи типів declaredIn зі свіжою позицією результату за
+	// ключем methodKey (P12.5.5.6).
+	implBy map[string][]implMethod
 )
+
+// implMethod — метод типу програми, який може реалізувати метод інтерфейсу.
+type implMethod struct {
+	sig *types.Signature
+	// fn — оголошене тіло; nil — тіла не видно (метод вбудованого
+	// поля-інтерфейсу, метод узагальненого типу).
+	fn *ssa.Function
+}
 
 // PublishProgram записує зведення експортованих функцій, чиї тіла вже є в prog.
 // Виклик стоїть до пулу воркерів. FactTypes не вмикається. Функція без тіла запису не отримує.
@@ -209,10 +220,12 @@ func PublishProgram(prog *ssa.Program, overlays map[string]*ssa.Package) {
 	twins := overlayTwins(funcs, overlays)
 	// Попередня публікація могла мати інші оверлеї: її свіжість і зведення
 	// не мають просочитися в цей прогін.
-	methods := methodNames(prog, overlays)
+	named := declaredTypes(prog, overlays)
+	methods := methodNames(named)
+	impls := implMethods(prog, named)
 	programMu.Lock()
 	overlayBy = twins
-	declaredIn, declaredMethods = prog, methods
+	declaredIn, declaredMethods, implBy = prog, methods, impls
 	programBy = map[string]*Summary{}
 	freshProg, freshBy, builderBy = nil, nil, nil
 	programMu.Unlock()
@@ -246,15 +259,76 @@ func PublishProgram(prog *ssa.Program, overlays map[string]*ssa.Package) {
 	programMu.Unlock()
 }
 
-// methodNames збирає ключі (methodKey) методів, оголошених на типах усіх
-// пакетів prog і їхніх імпортів. Метод інтерфейсу, якого тут немає, не має
-// реалізації в програмі: тип, локальний у функції, методів не оголошує, а
-// вбудоване поле лише просуває чужий оголошений метод.
-func methodNames(prog *ssa.Program, overlays map[string]*ssa.Package) map[string]bool {
+// methodNames збирає ключі (methodKey) методів, оголошених на типах named.
+// Метод інтерфейсу, якого тут немає, не має реалізації в програмі: тип,
+// локальний у функції, методів не оголошує, а вбудоване поле лише просуває
+// чужий оголошений метод.
+func methodNames(named []*types.Named) map[string]bool {
+	names := map[string]bool{}
+	for _, t := range named {
+		for m := range t.Methods() {
+			names[methodKey(m)] = true
+		}
+	}
+	return names
+}
+
+// implMethods збирає методи зі свіжою позицією результату з множин методів
+// типів програми: типів, яких потребує рантайм (зокрема всіх, що стають
+// інтерфейсом), і типів named та вказівників на них. Тіло — оголошений
+// метод: обгортка отримувача чи вбудованого поля лише пересилає його результат.
+func implMethods(prog *ssa.Program, named []*types.Named) map[string][]implMethod {
 	if prog == nil {
 		return nil
 	}
-	names := map[string]bool{}
+	impls := map[string][]implMethod{}
+	add := func(t types.Type) {
+		mset := types.NewMethodSet(t)
+		for sel := range mset.Methods() {
+			obj := sel.Obj().(*types.Func)
+			sig := sel.Type().(*types.Signature)
+			if FreshIndex(sig) < 0 {
+				continue
+			}
+			impls[methodKey(obj)] = append(impls[methodKey(obj)], implMethod{sig: sig, fn: declaredBody(prog, obj)})
+		}
+	}
+	for _, t := range prog.RuntimeTypes() {
+		add(t)
+	}
+	for _, t := range named {
+		if !types.IsInterface(t) {
+			add(t)
+			add(types.NewPointer(t))
+		}
+	}
+	return impls
+}
+
+// declaredBody — функція оголошеного методу obj або nil для методу
+// інтерфейсу й методу узагальненого типу.
+func declaredBody(prog *ssa.Program, obj *types.Func) *ssa.Function {
+	recv := obj.Signature().Recv()
+	if recv == nil || types.IsInterface(recv.Type()) || obj.Origin() != obj {
+		return nil
+	}
+	base := recv.Type()
+	if ptr, ok := base.(*types.Pointer); ok {
+		base = ptr.Elem()
+	}
+	if named, ok := types.Unalias(base).(*types.Named); ok && (named.TypeParams().Len() > 0 || named.TypeArgs().Len() > 0) {
+		return nil
+	}
+	return prog.FuncValue(obj)
+}
+
+// declaredTypes повертає іменовані типи рівня пакета з усіх пакетів prog,
+// їхніх імпортів та оверлеїв.
+func declaredTypes(prog *ssa.Program, overlays map[string]*ssa.Package) []*types.Named {
+	if prog == nil {
+		return nil
+	}
+	var out []*types.Named
 	seen := map[*types.Package]bool{}
 	var visit func(*types.Package)
 	visit = func(pkg *types.Package) {
@@ -269,9 +343,7 @@ func methodNames(prog *ssa.Program, overlays map[string]*ssa.Package) map[string
 				continue
 			}
 			if named, ok := tn.Type().(*types.Named); ok {
-				for m := range named.Methods() {
-					names[methodKey(m)] = true
-				}
+				out = append(out, named)
 			}
 		}
 		for _, imp := range pkg.Imports() {
@@ -284,7 +356,7 @@ func methodNames(prog *ssa.Program, overlays map[string]*ssa.Package) map[string
 	for _, alt := range overlays {
 		visit(alt.Pkg)
 	}
-	return names
+	return out
 }
 
 // methodKey — ім'я методу; неекспортоване ім'я — разом зі шляхом пакета.

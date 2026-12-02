@@ -190,15 +190,12 @@ func InteriorBase(call *ssa.Call) types.Type {
 // результату-інтерфейсу виклику call (P12.5.5.5), або nil, якщо результат не
 // інтерфейс чи тіла викликаної функції немає.
 func FreshIfaceBase(call *ssa.Call) types.Type {
-	callee := compiled(call.Call.StaticCallee())
-	if callee == nil || callee.Blocks == nil {
+	sig := call.Call.Signature()
+	index := FreshIndex(sig)
+	if index < 0 || !types.IsInterface(sig.Results().At(index).Type()) {
 		return nil
 	}
-	index := FreshIndex(callee.Signature)
-	if index < 0 || !types.IsInterface(callee.Signature.Results().At(index).Type()) {
-		return nil
-	}
-	if t := ifaceDynamic(callee, map[*ssa.Function]bool{}); t != nil {
+	if t := freshDynamic(call, map[*ssa.Function]bool{}); t != nil {
 		return pointee(t)
 	}
 	return nil
@@ -278,9 +275,25 @@ func ifaceDynamic(fn *ssa.Function, visiting map[*ssa.Function]bool) types.Type 
 
 // freshDynamic — динамічний тип результату виклику: статичний тип
 // вказівника або тип, який повертає тіло викликаної функції-інтерфейсу.
+// Для методу інтерфейсу тип у всіх реалізацій один (P12.5.5.6).
 func freshDynamic(call *ssa.Call, visiting map[*ssa.Function]bool) types.Type {
-	callee := compiled(call.Call.StaticCallee())
-	if callee == nil || callee.Blocks == nil {
+	callees, ok := freshCallees(call)
+	if !ok {
+		return nil
+	}
+	var found types.Type
+	for _, callee := range callees {
+		t := calleeDynamic(callee, visiting)
+		if t == nil || found != nil && !types.Identical(found, t) {
+			return nil
+		}
+		found = t
+	}
+	return found
+}
+
+func calleeDynamic(callee *ssa.Function, visiting map[*ssa.Function]bool) types.Type {
+	if callee.Blocks == nil {
 		return nil
 	}
 	index := FreshIndex(callee.Signature)
@@ -292,6 +305,45 @@ func freshDynamic(call *ssa.Call, visiting map[*ssa.Function]bool) types.Type {
 		return t
 	}
 	return ifaceDynamic(callee, visiting)
+}
+
+// freshCallees повертає тіла, які може виконати call: статично викликану
+// функцію або реалізації методу інтерфейсу (invokeTargets).
+func freshCallees(call *ssa.Call) ([]*ssa.Function, bool) {
+	if call.Call.IsInvoke() {
+		return invokeTargets(call)
+	}
+	callee := compiled(call.Call.StaticCallee())
+	return []*ssa.Function{callee}, callee != nil
+}
+
+// invokeTargets повертає тіла реалізацій методу виклику через інтерфейс
+// (P12.5.5.6): методи з тим самим ключем і сигнатурою в усіх типах програми,
+// яку опублікував PublishProgram. Тип, що має такий метод, але не весь
+// інтерфейс, лише звужує правило. false — програма інша, реалізацій немає
+// або тіла якоїсь не видно.
+func invokeTargets(call *ssa.Call) ([]*ssa.Function, bool) {
+	programMu.Lock()
+	published := declaredIn != nil && declaredIn == call.Parent().Prog
+	impls := implBy[methodKey(call.Call.Method)]
+	programMu.Unlock()
+	if !published {
+		return nil, false
+	}
+	sig := call.Call.Signature()
+	var out []*ssa.Function
+	for _, m := range impls {
+		if !types.Identical(m.sig, sig) {
+			continue
+		}
+		if m.fn == nil {
+			return nil, false
+		}
+		if fn := compiled(m.fn); !slices.Contains(out, fn) {
+			out = append(out, fn)
+		}
+	}
+	return out, len(out) > 0
 }
 
 // interiorBase повертає Alloc в основі ланцюга FieldAddr і Slice з хоча б
@@ -471,11 +523,24 @@ func freshAllocs(fn *ssa.Function) []*ssa.Alloc {
 	return out
 }
 
+// freshCall: кожне тіло, яке може виконати call, має свіжий результат.
 func freshCall(call *ssa.Call, fresh map[*ssa.Function]bool) bool {
-	callee := compiled(call.Call.StaticCallee())
+	callees, ok := freshCallees(call)
+	if !ok {
+		return false
+	}
+	for _, callee := range callees {
+		if !freshCallee(callee, fresh) {
+			return false
+		}
+	}
+	return true
+}
+
+func freshCallee(callee *ssa.Function, fresh map[*ssa.Function]bool) bool {
 	// Внутрішній результат — не початок об'єкта: ні повернути його як свій,
 	// ні перемістити в поле обходу не можна.
-	if callee == nil || callee.Blocks != nil && returnsInterior(callee) {
+	if callee.Blocks != nil && returnsInterior(callee) {
 		return false
 	}
 	if fresh[callee] {
@@ -818,8 +883,9 @@ func movedChild(v ssa.Value, store *ssa.Store, fresh map[*ssa.Function]bool) boo
 	return true
 }
 
-// freshSites повертає статичні виклики зі свіжим результатом за зведенням
-// v1. Без v1 (v0, корпус) таких місць немає.
+// freshSites повертає виклики зі свіжим результатом: статичні — за зведенням
+// v1, методу інтерфейсу — за свіжістю опублікованої програми. Без v1 (v0,
+// корпус) таких місць немає.
 func (v1 *v1Ctx) freshSites(instrs []ssa.Instruction) map[ssa.Instruction]bool {
 	if v1 == nil {
 		return nil
@@ -827,11 +893,16 @@ func (v1 *v1Ctx) freshSites(instrs []ssa.Instruction) map[ssa.Instruction]bool {
 	var out map[ssa.Instruction]bool
 	for _, instr := range instrs {
 		call, ok := instr.(*ssa.Call)
-		if !ok || call.Call.StaticCallee() == nil {
+		if !ok {
 			continue
 		}
-		sum := summaryOf(v1, call.Call.StaticCallee())
-		if sum == nil || !sum.Fresh || sum.Interior && InteriorBase(call) == nil {
+		if call.Call.IsInvoke() {
+			if !freshCall(call, nil) {
+				continue
+			}
+		} else if callee := call.Call.StaticCallee(); callee == nil {
+			continue
+		} else if sum := summaryOf(v1, callee); sum == nil || !sum.Fresh || sum.Interior && InteriorBase(call) == nil {
 			continue
 		}
 		site := freshValue(call)
