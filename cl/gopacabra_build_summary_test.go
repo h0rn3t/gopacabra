@@ -269,3 +269,110 @@ func UseGone() int {
 	prog.Build()
 	return lib, app, appFile
 }
+
+// TestGopacabraFreshInvoke — P12.5.5.6: виклик методу інтерфейсу свіжий, коли
+// свіжі всі реалізації методу в опублікованій програмі (форма database/sql
+// ctxDriverQuery). Викликач, що лише читає r.(*rows), ставить DecAccounted на
+// слово даних з розміром rows — і за ctxDriverQuery, і за прямим викликом
+// методу; ctxDriverQuery, яка результат повертає, — ні.
+func TestGopacabraFreshInvoke(t *testing.T) {
+	const src = `package foo
+
+import "errors"
+
+type Rows interface{ Close() error }
+
+type rows struct {
+	n, m  int
+	reuse bool
+}
+
+func (r *rows) Close() error {
+	r.reuse = false
+	return nil
+}
+
+var bad = errors.New("bad")
+
+func newRows(n int) (*rows, error) {
+	if n < 0 {
+		return nil, bad
+	}
+	return &rows{n: n}, nil
+}
+
+type QueryerContext interface{ QueryContext(q string) (Rows, error) }
+
+type Queryer interface{ Query(q string) (Rows, error) }
+
+type conn struct{}
+
+func (c *conn) query(q string) (Rows, error) {
+	r, err := newRows(len(q))
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (c *conn) QueryContext(q string) (Rows, error) { return c.query(q) }
+
+func (c *conn) Query(q string) (Rows, error) { return c.query(q) }
+
+func ctxDriverQuery(qc QueryerContext, qr Queryer, q string) (Rows, error) {
+	if qc != nil {
+		return qc.QueryContext(q)
+	}
+	return qr.Query(q)
+}
+
+func use(qc QueryerContext) int {
+	r, err := ctxDriverQuery(qc, nil, "abc")
+	if err != nil {
+		return -1
+	}
+	return r.(*rows).m + r.(*rows).n
+}
+
+func direct(qc QueryerContext) int {
+	r, err := qc.QueryContext("abcd")
+	if err != nil {
+		return -1
+	}
+	return r.(*rows).m + r.(*rows).n
+}
+
+var _ = Queryer(&conn{})
+`
+	t.Cleanup(func() { census.PublishProgram(nil, nil) })
+	ssaPkg, _, files := buildGoSSAPkg(t, src)
+	census.PublishProgram(ssaPkg.Prog, nil)
+	prog := newLLSSAProg(t)
+	t.Cleanup(prog.Dispose)
+	ret, _, err := NewPackageExWithEmbedMetaOptions(
+		prog, nil, nil, nil, ssaPkg, files, nil, false,
+		Options{GopacabraFree: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := ret.Module()
+	if err := llvm.VerifyModule(mod, llvm.ReturnStatusAction); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"foo.use", "foo.direct"} {
+		body := mustNamedFunction(t, mod, name).String()
+		sized := 0
+		for line := range strings.Lines(body) {
+			if strings.Contains(line, "runtime.DecAccounted") && strings.Contains(line, ", i64 24)") {
+				sized++
+			}
+		}
+		if sized == 0 {
+			t.Errorf("%s has no runtime.DecAccounted of 24 bytes (rows)\n%s", name, body)
+		}
+	}
+	if got := strings.Count(mustNamedFunction(t, mod, "foo.ctxDriverQuery").String(), "runtime.DecAccounted"); got != 0 {
+		t.Errorf("foo.ctxDriverQuery runtime.DecAccounted count = %d, want 0", got)
+	}
+}
